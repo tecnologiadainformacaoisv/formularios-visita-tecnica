@@ -66,43 +66,101 @@ const TARGETS = {
   }
 };
 
+// Guarda o payload bruto ANTES de processar. O app usa no-cors e nunca sabe
+// se o servidor falhou, então esta aba é a rede de segurança contra perda.
+function salvarPayloadBruto(ss, texto, tipo, municipio) {
+  const aba = ss.getSheetByName('_raw') || ss.insertSheet('_raw');
+  if (aba.getLastRow() === 0) {
+    aba.appendRow(['Recebido em', 'Tipo', 'Município', 'Status', 'Payload (parte 1)', 'Payload (parte 2)', 'Payload (parte 3)']);
+    aba.setFrozenRows(1);
+  }
+  const partes = [];
+  for (let i = 0; i < texto.length && partes.length < 3; i += 45000) {
+    partes.push(texto.substring(i, i + 45000));
+  }
+  aba.appendRow([new Date(), tipo, municipio, 'RECEBIDO'].concat(partes));
+  return aba.getLastRow();
+}
+
 function doPost(e) {
   const ss = SpreadsheetApp.openById(SHEET_ID_PRINCIPAL);
-  let abaDebug = ss.getSheetByName('_debug') || ss.insertSheet('_debug');
+  const abaDebug = ss.getSheetByName('_debug') || ss.insertSheet('_debug');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60000);
 
   try {
-    let dados;
+    let texto;
     if (e.parameter && e.parameter.payload) {
-      dados = JSON.parse(e.parameter.payload);
+      texto = e.parameter.payload;
     } else if (e.postData && e.postData.contents) {
-      dados = JSON.parse(e.postData.contents);
+      texto = e.postData.contents;
     } else {
       abaDebug.appendRow([new Date(), 'ERRO', 'Nenhum dado recebido']);
       return HtmlService.createHtmlOutput('Erro: sem dados');
     }
 
+    const dados = JSON.parse(texto);
     const tipo = normalizeTipo(dados.form_tipo || dados.form_id || dados.tipo || 'hospital');
     const config = getTargetConfig(tipo);
     const municipio = normalizarMunicipio(dados.s1_municipio || '');
 
-    saveDataToTarget(config, dados);
-    abaDebug.appendRow([new Date(), 'TARGET', tipo + ' -> ' + config.descricao]);
-    abaDebug.appendRow([new Date(), 'PRINCIPAL', 'OK']);
+    const linhaRaw = salvarPayloadBruto(ss, texto, tipo, municipio);
+    const abaRaw = ss.getSheetByName('_raw');
+    const erros = [];
+
+    try {
+      saveDataToTarget(config, dados);
+      abaDebug.appendRow([new Date(), 'PRINCIPAL', tipo + ' -> ' + config.descricao + ' OK']);
+    } catch (err) {
+      erros.push('PRINCIPAL: ' + err.message);
+      abaDebug.appendRow([new Date(), 'EXCEPTION PRINCIPAL', err.message, err.stack]);
+    }
 
     if (municipio) {
-      saveMunicipioData(config, municipio, dados);
-      abaDebug.appendRow([new Date(), 'MUNICÍPIO', municipio + ' – OK']);
+      try {
+        saveMunicipioData(config, municipio, dados);
+        abaDebug.appendRow([new Date(), 'MUNICÍPIO', municipio + ' – OK']);
+      } catch (err) {
+        erros.push('MUNICÍPIO: ' + err.message);
+        abaDebug.appendRow([new Date(), 'EXCEPTION MUNICÍPIO', err.message, err.stack]);
+      }
     } else {
       abaDebug.appendRow([new Date(), 'MUNICÍPIO', 'Município não informado – ignorado']);
     }
 
+    abaRaw.getRange(linhaRaw, 4).setValue(erros.length ? 'FALHA: ' + erros.join(' | ') : 'OK');
+
     return HtmlService.createHtmlOutput(
-      '<p style="font-family:sans-serif;color:green">✅ Dados salvos com sucesso.</p>'
+      erros.length
+        ? '<p style="font-family:sans-serif;color:#b45309">⚠ Recebido, mas com falha no processamento. Payload guardado em _raw.</p>'
+        : '<p style="font-family:sans-serif;color:green">✅ Dados salvos com sucesso.</p>'
     );
   } catch (err) {
     abaDebug.appendRow([new Date(), 'EXCEPTION', err.message, err.stack]);
     return HtmlService.createHtmlOutput('Erro: ' + err.message);
+  } finally {
+    lock.releaseLock();
   }
+}
+
+// Reprocessa linhas da aba _raw cujo status não seja OK (rode manualmente no editor).
+function reprocessarFalhas() {
+  const ss = SpreadsheetApp.openById(SHEET_ID_PRINCIPAL);
+  const aba = ss.getSheetByName('_raw');
+  if (!aba || aba.getLastRow() < 2) return;
+  const valores = aba.getRange(2, 1, aba.getLastRow() - 1, 7).getValues();
+  valores.forEach(function (row, i) {
+    if (row[3] === 'OK') return;
+    const dados = JSON.parse(row[4] + row[5] + row[6]);
+    const config = getTargetConfig(row[1]);
+    try {
+      saveDataToTarget(config, dados);
+      if (row[2]) saveMunicipioData(config, row[2], dados);
+      aba.getRange(i + 2, 4).setValue('OK (reprocessado)');
+    } catch (err) {
+      aba.getRange(i + 2, 4).setValue('FALHA: ' + err.message);
+    }
+  });
 }
 
 function doGet(e) {
